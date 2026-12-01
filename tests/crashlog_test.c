@@ -233,11 +233,24 @@ int main(void)
     r = rec(2);
     check("... nor the one after", cl_boot(&r, &kept, &busy) == 0);
     check("... still three", listed(&first) == 3);
+    /* moden-cvx7: a history-less build's .noinit layout leaves the boot guard's magic in busy (and its watchdog stage
+     * in kept); no crash in .noinit at the switch (a power-off since the last), so boots with nothing to save. Then the
+     * first real crash: appended, not let go as a save cut short */
+    busy = 0x42475244u, kept = 3;            /* main_fm1.c BOOTGUARD_MAGIC; wdt_stage 3 */
+    check("no crash in .noinit, stale busy and kept: nothing, both cleared",
+          cl_boot(NULL, &kept, &busy) == 0 && !busy && !kept);
+    check("... a restart, still none: nothing", cl_boot(NULL, &kept, &busy) == 0);
+    r = rec(1);
+    r.uptime_ms = 7;
+    check("... then crash 1: appended", cl_boot(&r, &kept, &busy) == 1 && kept == 1 && !busy);
+    check("... four records", listed(&first) == 4);
+    r = rec(2);
+    check("... crash 2: appended", cl_boot(&r, &kept, &busy) == 1 && listed(&first) == 5);
 
     /* a frame of another form under LH: taken (not the app's), nothing done */
     request("X");
     check("LH with other bytes: nothing sent", nsent == 0);
-    check("... nothing erased", listed(&first) == 3);
+    check("... nothing erased", listed(&first) == 5);
 
     /* the stacks' room at the crash (main_fm1.c fm1_fault: stacks.c pst_at_crash), 32-byte units in flags; guard from
      * EMU_MSG bit 3 or DBG_MSG bit 13 */

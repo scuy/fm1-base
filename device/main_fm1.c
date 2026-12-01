@@ -346,7 +346,11 @@ static void crash_keep(void)                        /* the boot: a crash since t
     cl_rec_t r;
     const fm1_crash_ctx_t *x = &fm1_crash_ctx[fm1_crash.count % FM1_CRASH_CTX_N];
     uint32_t i;
-    if (fm1_crash.magic != FM1_CRASH_MAGIC || !flash_ok)
+    if (fm1_crash.magic != FM1_CRASH_MAGIC) {
+        (void)cl_boot((cl_rec_t *)0, &fm1b_dbg.crash_kept, &fm1b_dbg.crash_saving);   /* no crash: no save under way */
+        return;
+    }
+    if (!flash_ok)
         return;
     memset(&r, 0, sizeof r);
     r.count = fm1_crash.count, r.vec = fm1_crash.vec, r.pc = fm1_crash.pc, r.rets = fm1_crash.rets;

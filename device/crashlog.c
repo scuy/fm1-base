@@ -169,10 +169,19 @@ static uint32_t cl_list(uint32_t at[CL_KEEP])
 /* the boot: r is the crash fm1_crash holds (count .. usp filled), kept the count already saved and busy a save under
  * way (both .noinit, zero after a power-on: fm1b_dbg). A save that did not finish (a crash or the watchdog inside it)
  * is not tried again: busy still set says so, and the crash it caused is let go too, so a fault in this path cannot
- * loop. 1 = appended, 0 = nothing new, < 0 = not kept */
+ * loop. r NULL: no crash in .noinit (fm1_crash's magic absent), so no save can be under way and none is kept: both
+ * cleared, the next crash (its count from 1) saved. Without that, a stale word in them stood until a crash and let it
+ * go: a build of another .noinit layout leaves its own there (moden-cvx7: the boot guard's magic in busy, kept from a
+ * history-less build across every restart and install, dropped the unit's first real crash). 1 = appended, 0 =
+ * nothing new, < 0 = not kept */
 static int cl_boot(cl_rec_t *r, uint32_t *kept, uint32_t *busy)
 {
     int rc;
+    if (!r) {
+        *kept = 0;
+        *busy = 0;
+        return 0;
+    }
     if (*busy) {
         *busy = 0;
         *kept = r->count;

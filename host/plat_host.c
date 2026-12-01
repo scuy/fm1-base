@@ -1257,8 +1257,10 @@ static void hcr_boot(void)                          /* main_fm1.c fm1_main's: a 
     cl_rec_t r;
     hcr_boot_ms = now_ms;
     hcr_rc = 0;
-    if (hcr.magic != HCR_MAGIC)
+    if (hcr.magic != HCR_MAGIC) {
+        (void)cl_boot(NULL, &hcr.kept, &hcr.busy);  /* no crash: no save under way (moden-cvx7) */
         return;
+    }
     memset(&r, 0, sizeof r);
     r.count = hcr.count, r.vec = hcr.vec, r.pc = hcr.pc, r.rets = hcr.rets, r.sp = hcr.sp, r.uptime_ms = hcr.uptime_ms;
     r.build = FM1B_BUILD, r.flags = CL_CTX, r.usp = hcr.usp, r.ssp = hcr.usp - 0x800u;
