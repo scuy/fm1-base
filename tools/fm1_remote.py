@@ -40,7 +40,17 @@ or by a program (an agent). Needs mido with python-rtmidi.
     dev scan | dev stop | dev found         Bluetooth MIDI devices (ble_stack = "own", ble_central = true): look for
     dev connect N | dev disconnect          them, list them, connect to found device N, let go
     dev status                              its state, the last failure and its code
+  --deadline S (anywhere)                  the whole run's limit (default: deadline_for, 30 s and more for each
+                                            command and wait); past it the run is stopped, every button and key let go
+                                            on a fresh connection, and the tool exits 3 instead of hanging
   e.g.  tools/fm1_remote.py tap REC wait 800 screen
+
+The commands run in a worker process the tool waits for up to the deadline (FM1_REMOTE_WORKER set in its
+environment); a stalled worker prints its Python stack (faulthandler, SIGUSR1) before it is killed. The worker leaves
+with os._exit, never through the interpreter's exit: there the garbage collector closes the mido input port, and
+python-rtmidi's close_port, holding the GIL, waits for CoreMIDI's thread to leave mido's callback, which waits for the
+GIL: a hang after every command had landed, about 1 run in 10 while the FM-1 talks (the screen reader's words, another
+program's traffic; measured on macOS, moden-a2ft). Every LC op is acked before the next, so nothing is in flight then.
 
 The firmware's side: device/main_fm1.c remote_frame (F0 7D 4C 43 ...), log_frame (F0 7D 4C 47), wifi_frame
 (F0 7D 4C 57), the crash history (device/crashlog.c, F0 7D 4C 48: its frames documented above log_frame), and the
@@ -70,7 +80,11 @@ The debug stats' frames (device/dbgstats.c, the record's layout there; parse_sta
   then "end N"; up in seconds, the times in us; flags 1 periodic, 2 a crash's, 4 written while playing, 8 the
   switch on
   F0 7D 4C 53 43 4C 52 F7         ("LSCLR") erases them; the answer "cleared" or "clear failed" (an update staged)."""
+import faulthandler
+import os
+import signal
 import struct
+import subprocess
 import sys
 import time
 
@@ -474,7 +488,119 @@ class FM1:
                 raise SystemExit(f"unknown command {c!r}\n\n{__doc__}")
 
 
+WORKER_ENV = "FM1_REMOTE_WORKER"     # set in the worker's environment: it runs the commands, main() waits for it
+DEADLINE_BASE = 30.0                # s: Python's start, the port's search (three HELLOs at 0.5 s), slack
+DEADLINE_ARG = 2.0                  # s more per argument: an LC op's bound is ACK_TRIES x ACK_TIMEOUT = 1 s
+DEADLINE_SLOW = {"stats": 10.0, "crashes": 3.0, "log": 2.0, "wifi": 3.0, "bta": 3.0, "dev": 3.0}   # answers' waits
+RESCUE_SECS = 15                    # the release-all after a stall: past this it is ended too (SIGALRM)
+STALL_EXIT = 3
+
+
+def deadline_for(argv):
+    """the whole run's limit in s for these arguments: DEADLINE_BASE, DEADLINE_ARG per argument, the slow commands'
+    answer waits and every wait's own time (a run asked to wait 10 s is not a stall at 9)"""
+    s = DEADLINE_BASE + DEADLINE_ARG * len(argv) + sum(DEADLINE_SLOW.get(a, 0.0) for a in argv)
+    for k in range(len(argv) - 1):
+        if argv[k] == "wait" and argv[k + 1].isdigit():
+            s += int(argv[k + 1]) / 1000
+    return s
+
+
+def finish(code):
+    """leave without the interpreter's exit, whose port close can hang (the module's docstring): flush, os._exit"""
+    for f in (sys.stdout, sys.stderr):
+        try:
+            f.flush()
+        except Exception:
+            pass
+    os._exit(code)
+
+
+def work(argv):
+    """the worker: the commands, then finish(); a SIGUSR1 (main() at the deadline) prints its stack first. No
+    garbage collection: mido's input sits in a reference cycle, and the collector's close of it is the hang"""
+    import gc
+    gc.disable()
+    faulthandler.enable()
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1)
+    code = 0
+    try:
+        run_args(argv)
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            code = e.code or 0
+        else:
+            print(e.code, file=sys.stderr)
+            code = 1
+    except BaseException:                       # a bug, or ^C: its traceback, as Python's exit would print it
+        import traceback
+        traceback.print_exc()
+        code = 1
+    finish(code)
+
+
+def stop(proc):
+    """a stalled worker: its stack printed (SIGUSR1, faulthandler), then killed"""
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            proc.send_signal(signal.SIGUSR1)
+            proc.wait(1.0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def rescue(port):
+    """after a stall: a fresh connection lets every button and key go and gives MASTER back; True when acked. A
+    rescue that stalls too is ended after RESCUE_SECS by SIGALRM's default action, not waited for"""
+    if hasattr(signal, "alarm"):
+        signal.alarm(RESCUE_SECS)
+    try:
+        FM1(port).run(["release-all"])
+        return True
+    except SystemExit as e:
+        print(f"fm1_remote: release-all failed: {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"fm1_remote: release-all failed: {e!r}", file=sys.stderr)
+    return False
+
+
 def main(argv):
+    """the commands in a worker process, waited for up to the deadline; past it, or on ^C, the worker is stopped,
+    release-all sent on a fresh connection and the exit is STALL_EXIT; else the worker's own exit code"""
+    if os.environ.get(WORKER_ENV):
+        work(argv)
+    deadline = None
+    if "--deadline" in argv:                     # (anywhere)
+        k = argv.index("--deadline")
+        try:
+            deadline = float(argv[k + 1])
+        except (IndexError, ValueError):
+            sys.exit("--deadline SECONDS")
+        argv = argv[:k] + argv[k + 2:]
+    if deadline is None:
+        deadline = deadline_for(argv)
+    port = argv[1] if argv[:1] == ["--port"] and len(argv) > 1 else None
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), *argv],
+                            env=dict(os.environ, **{WORKER_ENV: "1"}))
+    try:
+        code = proc.wait(timeout=deadline)
+        sys.exit(code if code >= 0 else 128 - code)
+    except subprocess.TimeoutExpired:
+        why = f"no end after {deadline:g} s (a stall)"
+    except KeyboardInterrupt:
+        why = "interrupted"
+    stop(proc)
+    print(f"fm1_remote: {why}: the run stopped; release-all on a fresh connection", file=sys.stderr)
+    print("fm1_remote: release-all " + ("done" if rescue(port) else "NOT done: a button or key may be held"),
+          file=sys.stderr)
+    finish(STALL_EXIT)
+
+
+def run_args(argv):
     port = None
     elf_path = None
     if "--elf" in argv:                          # (anywhere: the firmware's ELF for crashes' symbols)
